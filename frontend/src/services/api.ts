@@ -23,6 +23,35 @@ import type { UserResponse, ChatResponse, MessageResponse, ContactResponse, Grou
 /** Сеть до relay пропала: App возвращает экран переподключения вместо
  *  молчаливого «всё сломалось» после остановки/рестарта релея. */
 export const RELAY_UNREACHABLE_EVENT = "nurchat:relay-unreachable"
+/** Состояние связи с релеем сменилось (detail.connected: boolean).
+ *  ДиспATCHится при любом переходе connected<->disconnected; App решает,
+ *  когда показать оверлей переподключения (по истечении grace-таймаута), а UI —
+ *  баннер «Соединение…», не выкидывая пользователя из чата. */
+export const RELAY_CONNECTION_STATE_EVENT = "nurchat:relay-connection-state"
+
+let relayConnected = true
+let unreachableTimer: ReturnType<typeof setTimeout> | null = null
+// 30с безуспешных запросов — только тогда оверлей переподключения.
+// Короткие чихи сети не выкидывают из чата.
+const UNREACHABLE_GRACE_MS = 30000
+
+function setRelayConnected(connected: boolean): void {
+  if (relayConnected === connected) return
+  relayConnected = connected
+  if (connected) {
+    if (unreachableTimer) {
+      clearTimeout(unreachableTimer)
+      unreachableTimer = null
+    }
+    window.dispatchEvent(new CustomEvent(RELAY_CONNECTION_STATE_EVENT, { detail: { connected: true } }))
+  } else {
+    unreachableTimer = setTimeout(() => {
+      unreachableTimer = null
+      window.dispatchEvent(new Event(RELAY_UNREACHABLE_EVENT))
+    }, UNREACHABLE_GRACE_MS)
+    window.dispatchEvent(new CustomEvent(RELAY_CONNECTION_STATE_EVENT, { detail: { connected: false } }))
+  }
+}
 
 class ApiError extends Error {
   status: number
@@ -213,6 +242,9 @@ async function request<T>(
     }
     const headerToken = res.headers.get("X-CSRF-Token")
     if (headerToken) csrfTokenCache = headerToken
+    // Получили любой HTTP-ответ — relay сетевойдостижим, сбрасываем флаг разрыва
+    // (даже 4xx/5xx означает, что сеть жива).
+    if (typeof window !== "undefined") setRelayConnected(true)
     if (!res.ok) {
       // Access TTL is 30 min and the server rechecks JWTs on live sockets:
       // a 401 here usually means expiry, not logout — refresh once and retry.
@@ -233,10 +265,11 @@ async function request<T>(
     const elapsed = Math.round(performance.now() - startedAt)
     const kind = err instanceof DOMException && err.name === "AbortError" ? "timeout-abort" : "network-error"
     console.error("[api] request failed:", kind, method, path, `after ${elapsed}ms`, err)
-    // Не оставляем UI в полуживом состоянии: App вернёт экран переподключения,
-    // где можно выбрать локальный relay/другой адрес.
-    if (kind === "network-error" && typeof window !== "undefined") {
-      window.dispatchEvent(new Event(RELAY_UNREACHABLE_EVENT))
+    // Не оставляем UI в полуживом состоянии, но и не выкидываем из чата при
+    // коротком чихе сети: оверлей переподключения появится только после
+    // UNREACHABLE_GRACE_MS безуспешных запросов (см. setRelayConnected).
+    if ((kind === "network-error" || kind === "timeout-abort") && typeof window !== "undefined") {
+      setRelayConnected(false)
     }
     throw err
   } finally {

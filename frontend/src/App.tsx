@@ -1,5 +1,5 @@
 import { BrowserRouter, Routes, Route, Navigate, useNavigate } from "react-router-dom"
-import { lazy, Suspense, useState, useEffect } from "react"
+import { lazy, Suspense, useState, useEffect, useCallback, useRef } from "react"
 import { useTranslation } from "react-i18next"
 import { ThemeProvider } from "./context/ThemeContext"
 import AuthGuard from "./components/AuthGuard"
@@ -9,6 +9,7 @@ import ErrorBoundary from "./components/ErrorBoundary"
 import UpdateBanner from "./components/UpdateBanner"
 import MobileTabsLayout from "./components/mobile/MobileTabsLayout"
 import { platform } from "./services/platform"
+import { RELAY_CONNECTION_STATE_EVENT, RELAY_UNREACHABLE_EVENT } from "./services/api"
 import { e2eWorkerService } from "./services/e2eWorkerService"
 import { initSecureStorage } from "./services/e2e"
 import { setRecordNamespace } from "./services/secureStorage"
@@ -62,9 +63,47 @@ function App() {
   const { t } = useTranslation()
   const [serverReady, setServerReady] = useState(false)
   const { isMobile } = useMobile()
+  const unreachableTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
     platform.showMainWindow()
+  }, [])
+
+  const clearUnreachableTimer = useCallback(() => {
+    if (unreachableTimerRef.current) {
+      clearTimeout(unreachableTimerRef.current)
+      unreachableTimerRef.current = null
+    }
+  }, [])
+
+  // Связь с релеем пропала: не вылетаем из чата мгновенно. Баннер
+  // «Соединение…» показывается в UI сразу, оверлей переподключения —
+  // только после 30с безуспешных запросов.
+  useEffect(() => {
+    const handler = (e: CustomEvent<{ connected: boolean }>) => {
+      const { connected } = e.detail
+      if (connected) {
+        clearUnreachableTimer()
+        setServerReady(true)
+      } else {
+        unreachableTimerRef.current = setTimeout(() => {
+          unreachableTimerRef.current = null
+          setServerReady(false)
+        }, 30000)
+      }
+    }
+    window.addEventListener(RELAY_CONNECTION_STATE_EVENT, handler)
+    return () => {
+      window.removeEventListener(RELAY_CONNECTION_STATE_EVENT, handler)
+      clearUnreachableTimer()
+    }
+  }, [clearUnreachableTimer])
+
+  // Резервный сигнал (api.ts диспATCHит после 30с без ответов) — оверлей сразу.
+  useEffect(() => {
+    const handler = () => setServerReady(false)
+    window.addEventListener(RELAY_UNREACHABLE_EVENT, handler)
+    return () => window.removeEventListener(RELAY_UNREACHABLE_EVENT, handler)
   }, [])
 
   // Мобильная раскладка предзагружает вкладки сама (MobileTabsLayout).
